@@ -1,0 +1,83 @@
+name: Build pacman repository
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 3 1 * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: repo
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: cachyos/cachyos:latest
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git sudo
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          mkdir -p /etc/makepkg.conf.d
+          cat > /etc/makepkg.conf.d/v4.conf <<'EOF'
+          CFLAGS+=" -march=x86-64-v4"
+          CXXFLAGS+=" -march=x86-64-v4"
+          PACKAGECARCH="x86_64_v4"
+          EOF
+
+      - name: Build packages
+        run: |
+          mkdir -p public/x86_64_v4 work
+          for pkg in \
+            katemark-git \
+            kwin-effect-rounded-corners-git \
+            plasma6-applets-appgrid \
+            plasma6-applets-audio-visualizer \
+            plasma6-applets-panel-colorizer; do
+            git clone --depth 1 "https://aur.archlinux.org/$pkg.git" "work/$pkg"
+            cd "work/$pkg"
+            sed -i "s/^pkgrel=.*/pkgrel=$(date +%Y%m%d%H%M)/" PKGBUILD
+            chown -R builder:builder .
+            sudo -u builder makepkg -s --noconfirm
+            cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/public/x86_64_v4/"
+            cd "$GITHUB_WORKSPACE"
+          done
+
+      - name: Create repository database
+        run: |
+          cd public/x86_64_v4
+          repo-add aurforge.db.tar.gz ./*.pkg.tar.zst
+          rm -f aurforge.db aurforge.files
+          cp aurforge.db.tar.gz aurforge.db
+          cp aurforge.files.tar.gz aurforge.files
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repo
+          path: public
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: repo
+          path: public
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete repo --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
+          gh release create repo \
+            public/x86_64_v4/*.pkg.tar.zst \
+            public/x86_64_v4/aurforge.db \
+            public/x86_64_v4/aurforge.files \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "aurforge" \
+            --notes "Built $(date -u +%Y-%m-%d)"
