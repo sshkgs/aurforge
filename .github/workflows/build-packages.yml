@@ -1,0 +1,247 @@
+name: Build pacman repository
+
+on:
+  workflow_dispatch:
+    inputs:
+      katemark:
+        description: katemark-git
+        type: boolean
+        default: false
+      rounded_corners:
+        description: kwin-effect-rounded-corners-git
+        type: boolean
+        default: false
+      appgrid:
+        description: plasma6-applets-appgrid
+        type: boolean
+        default: false
+      audio_visualizer:
+        description: plasma6-applets-audio-visualizer
+        type: boolean
+        default: false
+      panel_colorizer:
+        description: plasma6-applets-panel-colorizer
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 3 * * *' # 毎日 12:00 JST 更新チェック
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repo
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: cachyos/cachyos:latest
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - name: Install build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git sudo github-cli jq curl
+          useradd -m builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          mkdir -p /etc/makepkg.conf.d
+          cat > /etc/makepkg.conf.d/v4.conf <<'EOF'
+          CFLAGS+=" -march=x86-64-v4"
+          CXXFLAGS+=" -march=x86-64-v4"
+          PACKAGECARCH="x86_64_v4"
+          EOF
+
+      - name: Build packages
+        id: build
+        env:
+          KATEMARK: ${{ inputs.katemark }}
+          ROUNDED_CORNERS: ${{ inputs.rounded_corners }}
+          APPGRID: ${{ inputs.appgrid }}
+          AUDIO_VISUALIZER: ${{ inputs.audio_visualizer }}
+          PANEL_COLORIZER: ${{ inputs.panel_colorizer }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p public/x86_64_v4 work existing
+
+          all_pkgs=(
+            katemark-git
+            kwin-effect-rounded-corners-git
+            plasma6-applets-appgrid
+            plasma6-applets-audio-visualizer
+            plasma6-applets-panel-colorizer
+          )
+
+          version_of() {
+            local ver=""
+            case "$1" in
+              katemark-git)
+                ver=$(gh api repos/obook/katemark/releases/latest --jq '.tag_name // empty' 2>/dev/null) || ver="" ;;
+              kwin-effect-rounded-corners-git)
+                ver=$(gh api repos/matinlotfali/KDE-Rounded-Corners/releases/latest --jq '.tag_name // empty' 2>/dev/null) || ver=""
+                # KWin が更新されたら再ビルドする
+                if [ -n "$ver" ]; then
+                  ver="$ver+kwin$(pacman -Si kwin | awk '/^Version/ && !n++ {print $3}')"
+                fi ;;
+              *)
+                ver=$(curl -fsSL "https://aur.archlinux.org/rpc/v5/info/$1" | jq -r '.results[0].Version // empty' 2>/dev/null || true) ;;
+            esac
+            echo "$ver"
+          }
+
+          # リリースがある場合は先に全資産を取得する(失敗したらジョブを止める)
+          has_release=$(gh release list --repo "$GITHUB_REPOSITORY" \
+            --json tagName --jq 'any(.[]; .tagName == "repo")')
+          if [ "$has_release" = "true" ]; then
+            gh release download repo --repo "$GITHUB_REPOSITORY" \
+              --pattern '*.pkg.tar.zst' --dir existing
+            gh release download repo --repo "$GITHUB_REPOSITORY" \
+              --pattern 'state.txt' --dir existing 2>/dev/null || true
+          fi
+
+          declare -A old_state=()
+          if [ -f existing/state.txt ]; then
+            while IFS='=' read -r k v; do
+              [ -n "$k" ] && old_state["$k"]="$v"
+            done < existing/state.txt
+          fi
+
+          pkgs=()
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "$KATEMARK" = "true" ] && pkgs+=(katemark-git)
+            [ "$ROUNDED_CORNERS" = "true" ] && pkgs+=(kwin-effect-rounded-corners-git)
+            [ "$APPGRID" = "true" ] && pkgs+=(plasma6-applets-appgrid)
+            [ "$AUDIO_VISUALIZER" = "true" ] && pkgs+=(plasma6-applets-audio-visualizer)
+            [ "$PANEL_COLORIZER" = "true" ] && pkgs+=(plasma6-applets-panel-colorizer)
+            [ "${#pkgs[@]}" -eq 0 ] && pkgs=("${all_pkgs[@]}")
+          else
+            for pkg in "${all_pkgs[@]}"; do
+              cur_ver="$(version_of "$pkg")"
+              if [ -n "$cur_ver" ] && [ "$cur_ver" != "${old_state[$pkg]:-}" ]; then
+                pkgs+=("$pkg")
+              fi
+            done
+          fi
+
+          if [ "${#pkgs[@]}" -eq 0 ]; then
+            echo "No new releases. Skipping build."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Building: ${pkgs[*]}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+          : > public/x86_64_v4/built.txt
+          for pkg in "${pkgs[@]}"; do
+            git clone --depth 1 "https://aur.archlinux.org/$pkg.git" "work/$pkg"
+            pushd "work/$pkg"
+            chown -R builder:builder .
+            # 先に取得して pkgver を確定させる(pkgver 変更時は pkgrel が 1 に戻るため)
+            sudo -u builder makepkg -so --noconfirm
+            sed -i "s/^pkgrel=.*/pkgrel=$(date +%Y%m%d%H%M)/" PKGBUILD
+            chown builder:builder PKGBUILD
+            sudo -u builder makepkg -e --noconfirm
+            cp ./*.pkg.tar.zst "$GITHUB_WORKSPACE/public/x86_64_v4/"
+            for f in ./*.pkg.tar.zst; do
+              basename "$f" >> "$GITHUB_WORKSPACE/public/x86_64_v4/built.txt"
+            done
+            popd
+            new_ver="$(version_of "$pkg")"
+            [ -n "$new_ver" ] && old_state["$pkg"]="$new_ver"
+          done
+
+          if [ "${#pkgs[@]}" -lt "${#all_pkgs[@]}" ]; then
+            for f in existing/*.pkg.tar.zst; do
+              [ -e "$f" ] || continue
+              fname="$(basename "$f")"
+              base_name="$(echo "$fname" | sed -E 's/-[^-]+-[^-]+-[^-]+\.pkg\.tar\.zst$//')"
+              keep=1
+              for pkg in "${pkgs[@]}"; do
+                if [ "$base_name" = "$pkg" ] || [ "$base_name" = "$pkg-debug" ]; then
+                  keep=0
+                fi
+              done
+              [ "$keep" -eq 1 ] && cp "$f" public/x86_64_v4/
+            done
+          fi
+
+          : > public/x86_64_v4/state.txt
+          for pkg in "${all_pkgs[@]}"; do
+            echo "$pkg=${old_state[$pkg]:-}" >> public/x86_64_v4/state.txt
+          done
+
+      - name: Create repository database
+        if: steps.build.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          cd public/x86_64_v4
+          repo-add aurforge.db.tar.gz ./*.pkg.tar.zst
+          rm -f aurforge.db aurforge.files
+          cp aurforge.db.tar.gz aurforge.db
+          cp aurforge.files.tar.gz aurforge.files
+
+      - uses: actions/upload-artifact@v7
+        if: steps.build.outputs.changed == 'true'
+        with:
+          name: repo
+          path: public
+
+  publish:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: repo
+          path: public
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd public/x86_64_v4
+          mapfile -t built < built.txt
+          assets=("${built[@]}" aurforge.db aurforge.files state.txt)
+
+          # GitHub は一部の記号を含むファイル名を書き換えるため、事前に止める
+          for f in "${assets[@]}"; do
+            case "$f" in
+              *:*|*~*) echo "Unsupported file name: $f"; exit 1 ;;
+            esac
+          done
+
+          has_release=$(gh release list --repo "$GITHUB_REPOSITORY" \
+            --json tagName --jq 'any(.[]; .tagName == "repo")')
+
+          if [ "$has_release" != "true" ]; then
+            gh release create repo "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "aurforge" \
+              --notes "Built $(date -u +%Y-%m-%d)"
+            exit 0
+          fi
+
+          # リリースは削除せず上書きし、その後で古い資産だけを消す
+          gh release upload repo "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+
+          gh release view repo --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets[].name' |
+          while read -r name; do
+            if [ ! -e "$name" ]; then
+              gh release delete-asset repo "$name" --yes --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+
+          gh release edit repo --repo "$GITHUB_REPOSITORY" \
+            --notes "Built $(date -u +%Y-%m-%d)"

@@ -1,0 +1,35 @@
+name: Reset Git History
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit_message:
+        description: コミットメッセージ
+        type: string
+        default: 'Initial commit'
+
+permissions:
+  contents: write
+
+jobs:
+  reset:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Squash all commits into one
+        env:
+          COMMIT_MESSAGE: ${{ inputs.commit_message }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+  
+          git checkout --orphan latest_branch
+          git add -A
+          git commit -m "$COMMIT_MESSAGE"
+          git branch -D main || true
+          git branch -m main
+          git push -f origin main
