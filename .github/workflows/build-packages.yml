@@ -24,7 +24,7 @@ on:
         type: boolean
         default: false
   schedule:
-    - cron: '0 3 * * *' # 毎日 12:00 JST 更新チェック
+    - cron: '0 5 * * *' # 毎日 14:00 JST 更新チェック
 
 permissions:
   contents: read
